@@ -1,6 +1,9 @@
 config/*.local.json
 node_modules/
 dist/
+keys/
 *.zip
+*.crx
+*.pem
 .DS_Store
 Thumbs.db

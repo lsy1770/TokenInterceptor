@@ -700,6 +700,277 @@ $('grokClear').addEventListener('click', async () => {
 
 // Google One / Gemini 订阅凭据
 let googleCaptureResult = null;
+let googleAccounts = [];
+let selectedGoogleAccount = null;
+
+function accountIdentityKey(account) {
+  if (!account) return '';
+  if (account.gaia) return `gaia:${account.gaia}`;
+  if (account.email) return `email:${account.email.toLowerCase()}`;
+  return Number.isInteger(account.authuser) ? `u:${account.authuser}` : '';
+}
+
+function isSameGoogleAccount(a, b) {
+  if (!a || !b) return false;
+  if (a.gaia && b.gaia) return String(a.gaia) === String(b.gaia);
+  if (a.email && b.email) return a.email.toLowerCase() === b.email.toLowerCase();
+  return Number.isInteger(a.authuser) && Number.isInteger(b.authuser) && a.authuser === b.authuser;
+}
+
+function updateGoogleAccountNotice(account, customWarning) {
+  const notice = $('googleMultiAccountNotice');
+  if (!account) {
+    notice.hidden = true;
+    notice.textContent = '';
+    return;
+  }
+  if (customWarning) {
+    notice.hidden = false;
+    notice.textContent = customWarning;
+    return;
+  }
+  if (account.needsReauth) {
+    notice.hidden = false;
+    notice.textContent = `账号 ${account.email}（u/${account.authuser}）会话已过期，点击「去登录」将直接定位该账号登录。`;
+    return;
+  }
+  if (Number.isInteger(account.authuser) && account.authuser > 0) {
+    notice.hidden = false;
+    notice.textContent = `已锁定多账号槽位 u/${account.authuser}（${account.email}）。点击「获取选中账户 Cookie」将自动同步 Play/One 上下文、核验防串号并在导出中标注 authuser=${account.authuser}。`;
+    return;
+  }
+  notice.hidden = true;
+  notice.textContent = '';
+}
+
+function updateGoogleAccountButtons() {
+  const hasSelected = Boolean(selectedGoogleAccount);
+  $('googleSwitchAccount').disabled = !hasSelected;
+  $('googleOpenAccountPlay').disabled = !hasSelected;
+  $('googleCapture').textContent = hasSelected
+    ? `获取 u/${selectedGoogleAccount.authuser} Cookie`
+    : '获取选中账户 Cookie';
+}
+
+function renderGoogleAccountList() {
+  const listEl = $('googleAccountList');
+  const countEl = $('googleAccountCount');
+  const keyword = ($('googleAccountSearch').value || '').trim().toLowerCase();
+
+  countEl.textContent = googleAccounts.length
+    ? `已登录 ${googleAccounts.length} 个`
+    : '未检测到账户';
+
+  if (!googleAccounts.length) {
+    listEl.innerHTML = '<div class="account-empty">未读取到已登录的 Google 账户。请先在浏览器登录 Google 后点击「刷新列表」。</div>';
+    updateGoogleAccountButtons();
+    updateGoogleAccountNotice(null);
+    return;
+  }
+
+  const filtered = googleAccounts.filter(acc => {
+    if (!keyword) return true;
+    const haystack = [
+      acc.email,
+      acc.name,
+      acc.gaia,
+      `u/${acc.authuser}`,
+      `authuser=${acc.authuser}`,
+      String(acc.authuser),
+    ].filter(Boolean).join(' ').toLowerCase();
+    return haystack.includes(keyword);
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="account-empty">没有匹配「${escapeHtml(keyword)}」的 Google 账户</div>`;
+    updateGoogleAccountButtons();
+    return;
+  }
+
+  listEl.innerHTML = filtered.map(acc => {
+    const selected = isSameGoogleAccount(acc, selectedGoogleAccount);
+    const classes = ['account-item'];
+    if (selected) classes.push('selected');
+    if (acc.needsReauth) classes.push('reauth');
+
+    const subParts = [acc.name, acc.gaia ? `GAIA ${acc.gaia}` : ''].filter(Boolean);
+    const badges = [];
+    if (acc.isDefault) badges.push('<span class="account-badge default">默认</span>');
+    if (acc.isPlayActive) badges.push('<span class="account-badge play">Play</span>');
+    if (acc.needsReauth) {
+      badges.push('<span class="account-badge reauth">需重登</span>');
+      badges.push(`<button class="account-relogin-btn" type="button" data-relogin-authuser="${acc.authuser}">去登录</button>`);
+    } else if (selected) {
+      badges.push('<span class="account-badge selected">已选</span>');
+    }
+
+    return `<div class="${classes.join(' ')}" role="option" aria-selected="${selected ? 'true' : 'false'}" tabindex="0" data-account-authuser="${acc.authuser}">`
+      + `<span class="account-slot">u/${acc.authuser}</span>`
+      + `<div class="account-meta">`
+      + `<span class="account-email" title="${escapeHtml(acc.email)}">${escapeHtml(acc.email)}</span>`
+      + (subParts.length ? `<span class="account-sub">${escapeHtml(subParts.join(' · '))}</span>` : '')
+      + `</div>`
+      + `<div class="account-badges">${badges.join('')}</div>`
+      + `</div>`;
+  }).join('');
+
+  updateGoogleAccountButtons();
+  updateGoogleAccountNotice(selectedGoogleAccount);
+}
+
+async function refreshGoogleAccounts(options = {}) {
+  const btn = $('googleRefreshAccounts');
+  const countEl = $('googleAccountCount');
+  btn.disabled = true;
+  btn.textContent = '扫描中…';
+  countEl.textContent = '正在扫描多账户…';
+  const response = await send('GOOGLE_LIST_ACCOUNTS');
+  btn.disabled = false;
+  btn.textContent = '刷新列表';
+
+  if (!response.ok) {
+    googleAccounts = [];
+    selectedGoogleAccount = null;
+    renderGoogleAccountList();
+    if (!options.silent) showToast(`读取 Google 账户失败：${response.error || '未知错误'}`);
+    return null;
+  }
+
+  googleAccounts = Array.isArray(response.accounts) ? response.accounts : [];
+  countEl.title = response.source ? `账户发现来源: ${response.source}` : '';
+  if (response.selected) {
+    selectedGoogleAccount = response.selected;
+  } else if (selectedGoogleAccount) {
+    selectedGoogleAccount = googleAccounts.find(a => isSameGoogleAccount(a, selectedGoogleAccount)) || googleAccounts[0] || null;
+  } else {
+    selectedGoogleAccount = googleAccounts[0] || null;
+  }
+  renderGoogleAccountList();
+  return selectedGoogleAccount;
+}
+
+async function switchToSelectedGoogleAccount(account, options = {}) {
+  const target = account || selectedGoogleAccount;
+  if (!target) {
+    showToast('请先在上方选择一个 Google 账户');
+    return null;
+  }
+  selectedGoogleAccount = target;
+  renderGoogleAccountList();
+
+  const btn = $('googleSwitchAccount');
+  setButtonBusy(btn, true, '正在切换校验…', '切换并校验账户');
+  setGoogleStatus(`切换 u/${target.authuser}…`, 'warning');
+  $('googleExportStatus').textContent = `正在切换并核验 ${target.email}（u/${target.authuser}）…`;
+
+  const response = await send('GOOGLE_SWITCH_ACCOUNT', {
+    account: target,
+    syncTabs: $('googleSyncTabs').checked,
+    openSites: options.openSites,
+    openLoginIfNeeded: Boolean(options.openLoginIfNeeded),
+  });
+  setButtonBusy(btn, false, '', '切换并校验账户');
+
+  if (!response.ok) {
+    if (response.needsReauth) {
+      setGoogleStatus('该账号需重登', 'warning');
+      $('googleExportStatus').textContent = response.error || `账号 ${target.email} 需要重新登录`;
+      updateGoogleAccountNotice({ ...target, needsReauth: true }, response.error);
+      showToast(response.error || '该账号需要重新登录');
+      return response;
+    }
+    setGoogleStatus('切换失败', 'error');
+    $('googleExportStatus').textContent = response.error || '切换账户失败';
+    showToast(`切换失败：${response.error || '未知错误'}`);
+    return response;
+  }
+
+  if (response.account) {
+    selectedGoogleAccount = response.account;
+    googleAccounts = googleAccounts.map(acc => (
+      isSameGoogleAccount(acc, response.account)
+        ? { ...acc, ...response.account, isPlayActive: Boolean(response.playOk || acc.isPlayActive) }
+        : { ...acc, isPlayActive: response.playOk ? false : acc.isPlayActive }
+    ));
+    renderGoogleAccountList();
+  }
+
+  updateGoogleAccountNotice(selectedGoogleAccount, response.warning || '');
+  if (response.probe) {
+    renderGoogleReadout({
+      ...response.probe,
+      email: (response.account && response.account.email) || response.probe.email,
+      gaia: (response.account && response.account.gaia) || response.probe.gaia,
+      authuser: response.account ? response.account.authuser : response.probe.authuser,
+    });
+  }
+
+  const syncedCount = Array.isArray(response.syncedTabs) ? response.syncedTabs.length : 0;
+  setGoogleStatus(`已切至 u/${selectedGoogleAccount.authuser}`, 'ok');
+  $('googleExportStatus').textContent = [
+    `已精准切换并核验：${selectedGoogleAccount.email}（u/${selectedGoogleAccount.authuser}）`,
+    response.playOk ? 'Play 会话已同步' : 'Play 待打开确认',
+    syncedCount ? `已同步 ${syncedCount} 个标签页` : '',
+  ].filter(Boolean).join(' · ');
+  if (!options.silent) {
+    showToast(`已切换到 ${selectedGoogleAccount.email}（u/${selectedGoogleAccount.authuser}）`);
+  }
+  return response;
+}
+
+$('googleAccountSearch').addEventListener('input', () => renderGoogleAccountList());
+$('googleRefreshAccounts').addEventListener('click', async () => {
+  const acc = await refreshGoogleAccounts();
+  if (acc) showToast(`已加载 ${googleAccounts.length} 个 Google 账户`);
+});
+
+$('googleAccountList').addEventListener('click', async (event) => {
+  const reloginBtn = event.target.closest('[data-relogin-authuser]');
+  if (reloginBtn) {
+    event.stopPropagation();
+    const idx = Number(reloginBtn.getAttribute('data-relogin-authuser'));
+    const acc = googleAccounts.find(a => a.authuser === idx);
+    if (!acc) return;
+    selectedGoogleAccount = acc;
+    renderGoogleAccountList();
+    const res = await send('GOOGLE_OPEN_SITES', { sites: ['accounts'], account: acc });
+    if (!res.ok) return showToast(`打开登录页失败：${res.error}`);
+    showToast(`已打开 ${acc.email} 的精准登录页`);
+    return;
+  }
+
+  const item = event.target.closest('[data-account-authuser]');
+  if (!item) return;
+  const idx = Number(item.getAttribute('data-account-authuser'));
+  const acc = googleAccounts.find(a => a.authuser === idx);
+  if (!acc) return;
+  await switchToSelectedGoogleAccount(acc);
+});
+
+$('googleAccountList').addEventListener('keydown', async (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  const item = event.target.closest('[data-account-authuser]');
+  if (!item) return;
+  event.preventDefault();
+  const idx = Number(item.getAttribute('data-account-authuser'));
+  const acc = googleAccounts.find(a => a.authuser === idx);
+  if (!acc) return;
+  await switchToSelectedGoogleAccount(acc);
+});
+
+$('googleSwitchAccount').addEventListener('click', () => {
+  void switchToSelectedGoogleAccount(selectedGoogleAccount);
+});
+
+$('googleOpenAccountPlay').addEventListener('click', async () => {
+  if (!selectedGoogleAccount) return showToast('请先选择目标 Google 账户');
+  const res = await send('GOOGLE_OPEN_SITES', {
+    sites: ['play'],
+    account: selectedGoogleAccount,
+  });
+  if (!res.ok) return showToast(`打开 Play 失败：${res.error}`);
+  showToast(`已打开 ${selectedGoogleAccount.email}（u/${selectedGoogleAccount.authuser}）的 Play 订阅页`);
+});
 
 document.querySelectorAll('[data-google-tab]').forEach(button => {
   button.addEventListener('click', () => {
@@ -726,17 +997,22 @@ function renderGoogleReadout(state) {
     return;
   }
   readout.hidden = false;
-  $('googleAccount').textContent = state.email || (state.loggedIn ? '已登录（未解析到邮箱）' : '未登录');
+  const slotPrefix = Number.isInteger(state.authuser) ? `[u/${state.authuser}] ` : '';
+  $('googleAccount').textContent = state.email
+    ? `${slotPrefix}${state.email}`
+    : (state.loggedIn ? `${slotPrefix}已登录（未解析到邮箱）` : `${slotPrefix}未登录`);
   $('googleGaia').textContent = state.gaia || '-';
   const caps = [];
-  caps.push(state.hasSapisid ? 'SAPISID ✓' : 'SAPISID ✗');
-  caps.push(state.hasStrong ? '强会话 ✓' : '强会话 ✗');
+  if (state.hasSapisid !== undefined) caps.push(state.hasSapisid ? 'SAPISID ✓' : 'SAPISID ✗');
+  if (state.hasStrong !== undefined) caps.push(state.hasStrong ? '强会话 ✓' : '强会话 ✗');
   if (state.finalUrl && /signin/.test(state.finalUrl)) caps.push('需登录');
-  $('googleCapability').textContent = caps.join(' · ');
+  $('googleCapability').textContent = caps.join(' · ') || (state.loggedIn ? '已登录' : '未登录');
 }
 
 async function probeGoogle() {
-  const response = await send('GOOGLE_PROBE');
+  const response = await send('GOOGLE_PROBE', {
+    account: selectedGoogleAccount || null,
+  });
   if (!response.ok) {
     setGoogleStatus('检测失败', 'error');
     $('googleExportStatus').textContent = response.error || '检测失败';
@@ -864,21 +1140,34 @@ $('googleSiteList').addEventListener('click', async (event) => {
   if (!btn) return;
   const key = btn.getAttribute('data-open-site-key');
   if (!key) return;
-  const response = await send('GOOGLE_OPEN_SITES', { sites: [key] });
+  const response = await send('GOOGLE_OPEN_SITES', {
+    sites: [key],
+    account: selectedGoogleAccount || null,
+  });
   if (!response.ok) return showToast(`打开失败：${response.error}`);
   showToast(`已打开 ${SITE_LABELS[key] || key}`);
 });
 
 $('googleCapture').addEventListener('click', async () => {
   const button = $('googleCapture');
-  setButtonBusy(button, true, '正在读取…', '一键取 Cookie');
-  $('googleExportStatus').textContent = '正在检查 google.com 域下的关键 Cookie 完整性…';
-  const response = await send('GOOGLE_CAPTURE_CREDENTIALS', {});
-  setButtonBusy(button, false, '', '一键取 Cookie');
+  const idleLabel = selectedGoogleAccount
+    ? `获取 u/${selectedGoogleAccount.authuser} Cookie`
+    : '获取选中账户 Cookie';
+  setButtonBusy(button, true, '正在校验并读取…', idleLabel);
+  $('googleExportStatus').textContent = selectedGoogleAccount
+    ? `正在精准切换并校验 ${selectedGoogleAccount.email}（u/${selectedGoogleAccount.authuser}）的 Cookie…`
+    : '正在检查 google.com 域下的关键 Cookie 完整性…';
+  const response = await send('GOOGLE_CAPTURE_CREDENTIALS', {
+    account: selectedGoogleAccount || null,
+    switchBeforeCapture: Boolean(selectedGoogleAccount),
+    syncTabs: $('googleSyncTabs').checked,
+  });
+  setButtonBusy(button, false, '', idleLabel);
   if (!response.ok) {
     clearGoogleExportOutputs();
     setGoogleStatus('导出失败', 'error');
     $('googleExportStatus').textContent = response.error || '导出失败';
+    showToast(response.error || '导出失败');
     return;
   }
   // 严格门禁：关键 Cookie 或站点会话不全时禁止导出，明确列出缺失项与待打开域名
@@ -895,12 +1184,20 @@ async function applyGoogleCapture(response) {
     return;
   }
   googleCaptureResult = response;
+  if (response.account) {
+    selectedGoogleAccount = { ...(selectedGoogleAccount || {}), ...response.account };
+    renderGoogleAccountList();
+  }
+  updateGoogleAccountNotice(selectedGoogleAccount, response.multiAccountWarning || '');
+
   $('googleCookiesTxt').value = response.cookiesTxt || '';
   $('googleCookieHeader').value = response.cookieHeader || '';
   $('googleCredsJSON').value = JSON.stringify({
     provider: response.provider,
     capturedAt: response.capturedAt,
     purpose: response.purpose,
+    ...(response.account ? { account: response.account } : {}),
+    ...(response.multiAccountWarning ? { multiAccountWarning: response.multiAccountWarning } : {}),
     summary: response.summary,
     credentials: response.credentials,
     cookies: response.cookies
@@ -914,7 +1211,11 @@ async function applyGoogleCapture(response) {
   const summary = response.summary || {};
   const bucketText = Object.entries(summary.buckets || {})
     .map(([key, names]) => `${key}:${names.length}`).join(' ');
+  const accountLabel = response.account && response.account.email
+    ? `${response.account.email} (u/${response.account.authuser})`
+    : '';
   $('googleExportStatus').textContent = [
+    accountLabel,
     `共 ${summary.total || 0} 条 Cookie`,
     '关键 Cookie 与站点会话齐全（可导出）',
     bucketText,
@@ -926,13 +1227,18 @@ async function applyGoogleCapture(response) {
     $('googleExportStatus').textContent += ` · 已刷新 ${refresh.rotated.join('/')}`;
   }
 
-  setGoogleStatus('齐全 · 可导出', 'ok');
+  setGoogleStatus(response.account ? `u/${response.account.authuser} · 可导出` : '齐全 · 可导出', 'ok');
   renderGoogleReadout({
+    email: response.account ? response.account.email : '',
+    gaia: response.account ? response.account.gaia : '',
+    authuser: response.account ? response.account.authuser : undefined,
     hasSapisid: summary.hasSapisid,
     hasStrong: summary.hasStrong,
     loggedIn: true
   });
-  showToast(`已校验齐全并取到 ${summary.total || 0} 条 Google Cookie`);
+  showToast(accountLabel
+    ? `已校验并获取 ${accountLabel} 的 ${summary.total || 0} 条 Cookie`
+    : `已校验齐全并取到 ${summary.total || 0} 条 Google Cookie`);
 }
 
 $('googleRetryCapture').addEventListener('click', async () => {
@@ -941,6 +1247,9 @@ $('googleRetryCapture').addEventListener('click', async () => {
   const response = await send('GOOGLE_CAPTURE_CREDENTIALS', {
     retried: true,
     force: true,
+    account: selectedGoogleAccount || null,
+    switchBeforeCapture: Boolean(selectedGoogleAccount),
+    syncTabs: $('googleSyncTabs').checked,
   });
   setButtonBusy(button, false, '', '我已登录，重新检查');
   if (!response.ok) {
@@ -959,7 +1268,10 @@ $('googleRetryCapture').addEventListener('click', async () => {
 
 $('googleOpenMissing').addEventListener('click', async () => {
   const keys = googlePendingSites.length ? googlePendingSites : ['accounts', 'play', 'one'];
-  const response = await send('GOOGLE_OPEN_SITES', { sites: keys });
+  const response = await send('GOOGLE_OPEN_SITES', {
+    sites: keys,
+    account: selectedGoogleAccount || null,
+  });
   if (!response.ok) return showToast(`打开失败：${response.error}`);
   showToast(`已打开 ${response.opened.length} 个缺失域名`);
 });
@@ -994,7 +1306,13 @@ $('googleCopyPython').addEventListener('click', () => {
 
 $('googleSaveTxt').addEventListener('click', () => {
   if (!requireGoogleExportReady()) return;
-  download(googleCaptureResult.cookiesTxt, `google_cookies_${Date.now()}.txt`, 'text/plain');
+  const acc = googleCaptureResult.account || selectedGoogleAccount;
+  const emailTag = acc && acc.email
+    ? acc.email.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40)
+    : '';
+  const slotTag = acc && Number.isInteger(acc.authuser) ? `u${acc.authuser}` : '';
+  const suffix = [emailTag, slotTag, Date.now()].filter(Boolean).join('_');
+  download(googleCaptureResult.cookiesTxt, `google_cookies_${suffix}.txt`, 'text/plain');
 });
 
 async function refreshGoogleBackupInfo() {
@@ -1052,11 +1370,15 @@ $('googleClearBackup').addEventListener('click', async () => {
 async function initializeGoogle() {
   const response = await send('GOOGLE_LAST_EXPORT');
   if (response.ok && response.info) {
+    const accLabel = response.info.account && response.info.account.email
+      ? ` · ${response.info.account.email} (u/${response.info.account.authuser})`
+      : '';
     $('googleExportStatus').textContent =
       `上次导出：${new Date(response.info.capturedAt).toLocaleString('zh-CN', { hour12: false })}`
-      + ` · ${response.info.summary ? response.info.summary.total : 0} 条`;
+      + `${accLabel} · ${response.info.summary ? response.info.summary.total : 0} 条`;
   }
   await refreshGoogleBackupInfo();
+  await refreshGoogleAccounts({ silent: true });
   await probeGoogle();
 }
 
@@ -1127,6 +1449,10 @@ chrome.storage.onChanged.addListener((_changes, areaName) => {
 });
 
 async function initialize() {
+  try {
+    const manifest = chrome.runtime && chrome.runtime.getManifest ? chrome.runtime.getManifest() : null;
+    if (manifest && manifest.version) $('appVersion').textContent = `v${manifest.version}`;
+  } catch (_) { /* ignore */ }
   const stored = await chrome.storage.local.get('selectedPlatform');
   const validPlatforms = new Set(['openai', 'claude', 'antigravity', 'grok', 'google', 'credentials']);
   selectPlatform(validPlatforms.has(stored.selectedPlatform) ? stored.selectedPlatform : 'openai');

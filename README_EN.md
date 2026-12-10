@@ -43,17 +43,14 @@ It is not an account manager and does not upload credentials. Sensitive data sta
 
 OpenAI, Claude, Antigravity, and Grok require no additional configuration.
 
-### 1. Download and load the extension
+### 1. Download and install the extension
 
-- **Option A (Recommended, Release ZIP):** Download the latest packaged extension [`token-interceptor.zip`](https://github.com/lsy1770/TokenInterceptor/releases/latest/download/token-interceptor.zip) (or pick a specific version from [Releases](https://github.com/lsy1770/TokenInterceptor/releases)) and unzip it to a local folder.
-- **Option B (From source):** Clone this repository.
-
-Then load it in your browser:
-
-1. Open `chrome://extensions/` or `edge://extensions/`.
-2. Enable Developer mode.
-3. Select **Load unpacked**.
-4. Choose the unzipped folder (or this project root), i.e. the directory containing `manifest.json`.
+- **Option A (Recommended, Drag-and-Drop CRX3 install):** Download [`token-interceptor.crx`](https://github.com/lsy1770/TokenInterceptor/releases/latest/download/token-interceptor.crx) (or run `npm run package` to build `dist/token-interceptor.crx`):
+  1. Open `chrome://extensions/` or `edge://extensions/`.
+  2. Enable **Developer mode**.
+  3. Drag and drop `dist/token-interceptor.crx` onto the extensions page and click **Add extension**.
+  > Note: The local signing key is stored in `keys/extension.pem` (gitignored) so future builds keep the same Extension ID for in-place upgrades.
+- **Option B (Unpacked ZIP / From source):** Download [`token-interceptor.zip`](https://github.com/lsy1770/TokenInterceptor/releases/latest/download/token-interceptor.zip) and unzip it (or clone this repo), enable **Developer mode**, click **Load unpacked**, and select the folder containing `manifest.json`.
 
 ### 2. Start a flow
 

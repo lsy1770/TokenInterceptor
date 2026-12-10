@@ -1362,9 +1362,30 @@ async function run(msg, sender) {
       return { ok:true };
     }
 
+    // ── Google One / Gemini 订阅：多账户列表与精准切换 ──
+    case 'GOOGLE_LIST_ACCOUNTS': {
+      const result = await GoogleCreds.listAccounts();
+      return { ok: true, ...result };
+    }
+
+    case 'GOOGLE_SWITCH_ACCOUNT': {
+      if (!msg.account) throw new Error('请先选择目标 Google 账号');
+      const result = await GoogleCreds.switchAccount(msg.account, {
+        syncTabs: msg.syncTabs !== false,
+        openSites: msg.openSites,
+        openLoginIfNeeded: Boolean(msg.openLoginIfNeeded),
+      });
+      return result;
+    }
+
     // ── Google One / Gemini 订阅：一键取 Cookie ──
     case 'GOOGLE_CAPTURE_CREDENTIALS': {
-      const payload = await GoogleCreds.capture({ script: msg.script });
+      const payload = await GoogleCreds.capture({
+        script: msg.script,
+        account: msg.account || null,
+        switchBeforeCapture: msg.switchBeforeCapture !== false,
+        syncTabs: Boolean(msg.syncTabs),
+      });
       return { ok: true, ...payload };
     }
 
@@ -1375,9 +1396,11 @@ async function run(msg, sender) {
       return { ok: true, sites };
     }
 
-    // 主动打开缺的站点
+    // 主动打开缺的站点（支持按选中 Google 账号精准定位 authuser）
     case 'GOOGLE_OPEN_SITES': {
-      const opened = await GoogleCreds.openSites(msg.sites || ['accounts', 'play', 'one']);
+      const opened = await GoogleCreds.openSites(msg.sites || ['accounts', 'play', 'one'], {
+        account: msg.account || null,
+      });
       return { ok: true, opened };
     }
 
@@ -1391,7 +1414,13 @@ async function run(msg, sender) {
       return { ok: true, info: await GoogleCreds.getLastExport() };
 
     case 'GOOGLE_PROBE':
-      return { ok: true, state: await GoogleCreds.probe() };
+      return {
+        ok: true,
+        state: await GoogleCreds.probe({
+          account: msg.account || null,
+          authuser: msg.authuser,
+        }),
+      };
 
     // ── Google One / Gemini 订阅：Cookie 注入登录 ──
     case 'GOOGLE_INJECT_COOKIES': {

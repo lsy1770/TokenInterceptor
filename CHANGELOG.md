@@ -2,6 +2,19 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning where practical.
 
+## 4.6.0
+
+### Added
+
+- **Google 多账户精准发现、切换与定向导出**：
+  - 支持三层账户发现链路（同源 `accounts.google.com` 标签页 `ListAccounts` → 直连 `ListAccounts` → 绕过 MV3 Service Worker `Origin` 限制的并行多槽位 `myaccount.google.com/u/{i}/` & `one.google.com/u/{i}/ai` 扫描），在登录大量 Google 账号时可完整列出所有槽位（`u/0`、`u/1`、…）、邮箱、GAIA、默认/Play 活跃/需重登状态。
+  - Popup 新增多账户选择器卡片，支持按邮箱、名称、GAIA、序号实时搜索筛选，点击即可切换账户并同步 `play.google.com` / `one.google.com` 会话上下文（可选同步已打开的 Google 标签页）。
+  - 每次切换与导出均按 GAIA / 邮箱重新解析最新 `authuser` 索引并核验目标页面身份，防止索引漂移和串号；会话失效账号提供 `AccountChooser?Email=...` 精准重登入口。
+  - 导出的 `cookies.txt` 头部注释、JSON、Python 片段（`AUTHUSER` / `X-Goog-AuthUser`）及下载文件名均标注目标账户。
+- **直接拖拽安装的 CRX3 浏览器安装包**：
+  - 新增零依赖标准 CRX3 签名打包器 `scripts/crx3.js`，集成至 `npm run package`，同步输出可直接拖拽到 `chrome://extensions/` 或 `edge://extensions/` 安装的 `.crx` 文件与原有 `.zip` 包，并在打包后自动执行签名自检。
+  - 签名私钥保存在本地 `keys/extension.pem`（已忽略提交），确保后续更新保持稳定扩展 ID 并支持原位拖拽覆盖升级。
+
 ## 4.5.0
 
 ### Changed

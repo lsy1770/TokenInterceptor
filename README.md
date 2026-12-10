@@ -43,17 +43,14 @@
 
 OpenAI、Claude、Antigravity 和 Grok 均无需填写额外配置。
 
-### 1. 下载并加载扩展
+### 1. 下载并安装扩展
 
-- **方式 A（推荐，直接下载安装包）**：点击下载最新扩展压缩包 [`token-interceptor.zip`](https://github.com/lsy1770/TokenInterceptor/releases/latest/download/token-interceptor.zip)（或在 [Releases](https://github.com/lsy1770/TokenInterceptor/releases) 选择历史版本），解压到一个本地文件夹。
-- **方式 B（从源码加载）**：克隆本仓库。
-
-随后在浏览器中加载：
-
-1. 打开 `chrome://extensions/` 或 `edge://extensions/`。
-2. 开启“开发者模式”。
-3. 点击“加载已解压的扩展程序”。
-4. 选择解压后的目录（或本项目根目录），即包含 `manifest.json` 的目录。
+- **方式 A（推荐，直接拖拽 `.crx` 安装）**：下载最新安装包 [`token-interceptor.crx`](https://github.com/lsy1770/TokenInterceptor/releases/latest/download/token-interceptor.crx)（或在本地运行 `npm run package` 生成 `dist/token-interceptor.crx`）：
+  1. 打开 `chrome://extensions/` 或 `edge://extensions/`。
+  2. 开启右上角（或左侧边栏）的「开发者模式」。
+  3. 直接把 `dist/token-interceptor.crx` 拖拽到扩展管理页面中，点击「添加扩展程序」即可完成安装。
+  > 提示：本地构建的签名私钥保存在 `keys/extension.pem`（已加入 `.gitignore`），后续重新打包会复用同一扩展 ID，直接拖入新 `.crx` 即可原位升级。
+- **方式 B（解压加载 ZIP / 源码加载）**：下载 [`token-interceptor.zip`](https://github.com/lsy1770/TokenInterceptor/releases/latest/download/token-interceptor.zip) 解压（或克隆本仓库），在开启「开发者模式」后点击「加载已解压的扩展程序」，选择包含 `manifest.json` 的目录。
 
 ### 2. 开始授权
 
@@ -109,6 +106,13 @@ OpenAI、Claude、Antigravity 和 Grok 均无需填写额外配置。
 ### Google One / Gemini
 
 面向 **Google One 订阅开通与取消续费** 的两步操作，配套 `google_one_daichong.py` 这类协议脚本使用。
+
+**多 Google 账户精准选中与切换**：
+
+- 自动通过 `accounts.google.com/ListAccounts` 列出当前浏览器已登录的全部 Google 账户（支持显示 `u/0`、`u/1`、… 序号、邮箱、名称、GAIA、默认账号/Play 活跃账号/需重登状态）。
+- 账号很多时可通过顶部搜索框按邮箱、名称、GAIA 或 `u/序号` 实时快速筛选。
+- 点击选中并切换账户时，自动按 GAIA / 邮箱重新解析最新 `authuser` 索引（防止增删账号导致索引漂移），同步切换 `play.google.com` / `one.google.com` 会话上下文（可选同步已打开的 Google 服务标签页），并核验返回页面身份与目标账户一致，防止串号。
+- 定向导出时，自动在 `cookies.txt` 头部注释、JSON 元数据、Python 片段（`AUTHUSER` / `X-Goog-AuthUser`）及下载文件名中标注目标账户，且所有待补全的登录/域名跳转链接都会精准携带该账户的 `authuser` 或 `AccountChooser?Email=...`。
 
 **一键取 Cookie**：
 
@@ -180,7 +184,7 @@ OpenAI、Claude、Antigravity 和 Grok 均无需填写额外配置。
 npm test          # OAuth 解析、Token 解析与后台 smoke test
 npm run check     # Manifest、路径、JavaScript 和 DOM 引用检查
 npm run verify    # 执行全部质量检查
-npm run package   # 生成可分发的扩展 ZIP 安装包到 dist/
+npm run package   # 生成可直接拖拽安装的 CRX3 (.crx) 与 ZIP 安装包到 dist/
 ```
 
 修改扩展后，在扩展管理页点击“重新加载”。协议或权限变更必须同步更新测试与文档。

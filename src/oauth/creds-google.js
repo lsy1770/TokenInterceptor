@@ -41,6 +41,24 @@ const GoogleCreds = (() => {
   const BACKUP_PREFIX = '_gci_backup_';
   const BACKUP_KEY = 'googleCookieBackup';
   const LAST_EXPORT_KEY = 'lastGoogleCredsExport';
+  const SELECTED_ACCOUNT_KEY = 'selectedGoogleAccount';
+
+  const MAX_ACCOUNT_SLOTS = 32;
+  const SLOT_PROBE_BATCH_SIZE = 4;
+
+  const LIST_ACCOUNTS_ENDPOINTS = [
+    {
+      url: 'https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&mo=1&json=standard',
+      init: {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: ' ',
+      },
+    },
+  ];
+
+  const IGNORED_EMAIL_PATTERN = /^(?:no-?reply|support|help|admin|info|privacy|press|sales|security)@|@(?:example\.com|w3\.org|schema\.org|googleapis\.com)$/i;
 
   const FLOW_MAIN_NAMES = new Set([
     'SID', 'HSID', 'SSID', 'APISID', 'SAPISID',
@@ -169,7 +187,7 @@ const GoogleCreds = (() => {
     }
     if (!allowLoginPage) {
       // 登录入口本身就是允许打开的（accounts 点位用），其他点位不应指向登录页
-      if (/ServiceLogin|\/v3\/signin/i.test(parsed.pathname + parsed.search)) {
+      if (/ServiceLogin|AccountChooser|\/v3\/signin/i.test(parsed.pathname + parsed.search)) {
         return '这是登录跳转地址，只允许 accounts 点位使用';
       }
     }
@@ -338,13 +356,19 @@ const GoogleCreds = (() => {
       .join('; ');
   }
 
-  function toNetscape(cookies) {
+  function toNetscape(cookies, meta = null) {
+    const account = meta && meta.account ? meta.account : null;
     const lines = [
       '# Netscape HTTP Cookie File',
       '# 由 Token Interceptor 导出 — 供 google_one_daichong.py 使用',
       `# exported_at: ${new Date().toISOString()}`,
-      '',
     ];
+    if (account) {
+      if (account.email) lines.push(`# account: ${account.email}`);
+      if (Number.isInteger(account.authuser)) lines.push(`# authuser: ${account.authuser}`);
+      if (account.gaia) lines.push(`# gaia: ${account.gaia}`);
+    }
+    lines.push('');
     for (const c of cookies) {
       const hostOnly = Boolean(c.hostOnly) || !String(c.domain || '').startsWith('.');
       const domain = normalizeDomain(c.domain);
@@ -363,12 +387,24 @@ const GoogleCreds = (() => {
     return lines.join('\n') + '\n';
   }
 
-  function toPythonLiteral(cookies) {
+  function toPythonLiteral(cookies, meta = null) {
+    const account = meta && meta.account ? meta.account : null;
     const pairs = cookies.map(c => `    ("${normalizeDomain(c.domain)}", "${c.name}", "${String(c.value).replace(/"/g, '\\"')}"),`);
+    const accountLines = account ? [
+      `ACCOUNT_EMAIL = ${JSON.stringify(account.email || '')}`,
+      `ACCOUNT_GAIA = ${JSON.stringify(account.gaia || '')}`,
+      `AUTHUSER = ${Number.isInteger(account.authuser) ? account.authuser : 0}`,
+      '',
+    ] : [];
+    const authUserHeaderHint = account && Number.isInteger(account.authuser)
+      ? ['# 多账号场景请求头建议附带: {"X-Goog-AuthUser": str(AUTHUSER)}', '']
+      : [];
     return [
       '# 贴进 google_one_daichong.py 的自定义 session 里即可',
       '#   from curl_cffi import requests as cffi_requests',
       '#   s = cffi_requests.Session(impersonate="chrome"); _install(s, COOKIES)',
+      ...authUserHeaderHint,
+      ...accountLines,
       'COOKIES = [',
       ...pairs,
       ']',
@@ -389,7 +425,697 @@ const GoogleCreds = (() => {
     ].join('\n');
   }
 
-  function summarize(cookies, creds) {
+  function normalizeAuthuser(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const num = Number(value);
+    if (!Number.isInteger(num) || num < 0) return null;
+    return num;
+  }
+
+  function buildSiteUrl(siteOrKey, account = null) {
+    const site = typeof siteOrKey === 'string' ? siteByKey(siteOrKey) : siteOrKey;
+    if (!site) return '';
+    const authuser = normalizeAuthuser(account && account.authuser);
+    const email = String((account && account.email) || '').trim();
+
+    if (site.key === 'accounts') {
+      if (email) {
+        const cont = authuser !== null
+          ? `https://myaccount.google.com/u/${authuser}/`
+          : 'https://myaccount.google.com/';
+        return `https://accounts.google.com/AccountChooser?Email=${encodeURIComponent(email)}&continue=${encodeURIComponent(cont)}`;
+      }
+      return site.url;
+    }
+    if (authuser === null) return site.url;
+    if (site.key === 'play') {
+      return `https://play.google.com/store/account/subscriptions?authuser=${authuser}`;
+    }
+    if (site.key === 'one') {
+      return `https://one.google.com/u/${authuser}/ai`;
+    }
+    if (site.key === 'payments') {
+      return `https://payments.google.com/gp/w/u/${authuser}/home/paymentmethods`;
+    }
+    if (site.key === 'gemini') {
+      return `https://gemini.google.com/u/${authuser}/app`;
+    }
+    return site.url;
+  }
+
+  function parseListAccountsResponse(rawText) {
+    let text = String(rawText || '').trim();
+    if (!text) return [];
+    // Google XSSI 防护前缀：)]}'\n
+    text = text.replace(/^\)\]\}'\s*/, '');
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      try {
+        const unescaped = text.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => (
+          String.fromCharCode(parseInt(hex, 16))
+        ));
+        parsed = JSON.parse(unescaped);
+      } catch {
+        return [];
+      }
+    }
+    let rows = [];
+    if (Array.isArray(parsed)) {
+      if (parsed[0] === 'gaia.l.a.r' && Array.isArray(parsed[1])) {
+        rows = parsed[1];
+      } else if (parsed.length && Array.isArray(parsed[0]) && parsed[0][0] === 'gaia.l.a') {
+        rows = parsed;
+      }
+    }
+    const seen = new Set();
+    const accounts = [];
+    let hasExplicitDefault = false;
+
+    rows.forEach((row, index) => {
+      if (!Array.isArray(row)) return;
+      const email = typeof row[3] === 'string'
+        ? row[3].trim()
+        : (row.find(v => typeof v === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) || '').trim();
+      if (!email) return;
+      const key = email.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+
+      const name = typeof row[2] === 'string' ? row[2].trim() : '';
+      const avatar = typeof row[4] === 'string' ? row[4].trim() : '';
+      const gaiaRaw = row[10];
+      const gaia = (typeof gaiaRaw === 'string' || typeof gaiaRaw === 'number')
+        ? String(gaiaRaw).trim()
+        : '';
+      const validFlag = row[1] !== 0 && row[1] !== false;
+      const signedIn = row[5] !== 0 && row[5] !== false && validFlag;
+      const isDefault = row[6] === 1 || row[6] === true;
+      if (isDefault) hasExplicitDefault = true;
+      const needsReauth = row[7] === 1 || row[7] === true || !signedIn;
+      const authuser = index;
+
+      accounts.push({
+        authuser,
+        email,
+        name,
+        avatar,
+        gaia,
+        signedIn,
+        isDefault,
+        needsReauth,
+        valid: signedIn && !needsReauth,
+      });
+    });
+
+    if (!hasExplicitDefault && accounts.length) {
+      accounts[0].isDefault = true;
+    }
+    return accounts;
+  }
+
+  function parsePlayActiveAccount(cookies) {
+    const hit = (cookies || []).find(c => c && c.name === 'PLAY_ACTIVE_ACCOUNT' && c.value);
+    if (!hit) return { raw: '', email: '', gaia: '' };
+    let raw = String(hit.value);
+    try { raw = decodeURIComponent(raw); } catch { /* ignore */ }
+    const emailMatch = raw.match(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/);
+    const gaiaMatch = raw.match(/\b(\d{15,25})\b/);
+    return {
+      raw,
+      email: emailMatch ? emailMatch[1].toLowerCase() : '',
+      gaia: gaiaMatch ? gaiaMatch[1] : '',
+    };
+  }
+
+  function resolveAccount(target, accounts) {
+    const list = Array.isArray(accounts) ? accounts : [];
+    if (!list.length || target == null) return null;
+
+    if (typeof target === 'number') {
+      return list.find(a => a.authuser === target) || null;
+    }
+    if (typeof target === 'string') {
+      const trimmed = target.trim();
+      if (!trimmed) return null;
+      if (/^\d+$/.test(trimmed)) {
+        const byGaia = list.find(a => a.gaia && a.gaia === trimmed);
+        if (byGaia) return byGaia;
+        const idx = Number(trimmed);
+        return list.find(a => a.authuser === idx) || null;
+      }
+      const lower = trimmed.toLowerCase();
+      return list.find(a => String(a.email || '').toLowerCase() === lower) || null;
+    }
+    if (typeof target === 'object') {
+      const gaia = String(target.gaia || '').trim();
+      if (gaia) {
+        const hit = list.find(a => a.gaia && a.gaia === gaia);
+        if (hit) return hit;
+      }
+      const email = String(target.email || '').trim().toLowerCase();
+      if (email) {
+        const hit = list.find(a => String(a.email || '').toLowerCase() === email);
+        if (hit) return hit;
+      }
+      const idx = normalizeAuthuser(target.authuser);
+      if (idx !== null) {
+        return list.find(a => a.authuser === idx) || null;
+      }
+    }
+    return null;
+  }
+
+  function verifyAccountIdentity(expectedAccount, probed) {
+    if (!expectedAccount || !probed) {
+      return { matched: false, mismatch: false, reason: '' };
+    }
+    const expGaia = String(expectedAccount.gaia || '').trim();
+    const gotGaia = String(probed.gaia || '').trim();
+    if (expGaia && gotGaia) {
+      if (expGaia === gotGaia) return { matched: true, mismatch: false, reason: 'gaia' };
+      return {
+        matched: false,
+        mismatch: true,
+        reason: `GAIA 不匹配（期望 ${expGaia}，实际返回 ${gotGaia}）`,
+      };
+    }
+    const expEmail = String(expectedAccount.email || '').trim().toLowerCase();
+    const gotEmail = String(probed.email || '').trim().toLowerCase();
+    if (expEmail && gotEmail) {
+      if (expEmail === gotEmail) return { matched: true, mismatch: false, reason: 'email' };
+      return {
+        matched: false,
+        mismatch: true,
+        reason: `邮箱不匹配（期望 ${expectedAccount.email}，实际返回 ${probed.email}）`,
+      };
+    }
+    return { matched: false, mismatch: false, reason: '' };
+  }
+
+  async function getSelectedAccount() {
+    if (!chrome.storage || !chrome.storage.local || !chrome.storage.local.get) return null;
+    const stored = await chrome.storage.local.get(SELECTED_ACCOUNT_KEY);
+    return stored[SELECTED_ACCOUNT_KEY] || null;
+  }
+
+  async function setSelectedAccount(account) {
+    if (!chrome.storage || !chrome.storage.local || !chrome.storage.local.set) return null;
+    if (!account) {
+      if (chrome.storage.local.remove) await chrome.storage.local.remove(SELECTED_ACCOUNT_KEY);
+      return null;
+    }
+    const record = {
+      authuser: normalizeAuthuser(account.authuser),
+      email: String(account.email || '').trim(),
+      name: String(account.name || '').trim(),
+      gaia: String(account.gaia || '').trim(),
+      isDefault: Boolean(account.isDefault),
+      updatedAt: new Date().toISOString(),
+    };
+    await chrome.storage.local.set({ [SELECTED_ACCOUNT_KEY]: record });
+    return record;
+  }
+
+  function extractUrlAuthuser(rawUrl) {
+    if (!rawUrl) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      const q = parsed.searchParams.get('authuser');
+      if (q !== null && /^\d+$/.test(q)) return Number(q);
+      const m = parsed.pathname.match(/\/u\/(\d+)(?:\/|$)/);
+      if (m) return Number(m[1]);
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  function extractPageIdentity(html, finalUrl = '') {
+    const text = String(html || '');
+    const signal = (text.match(/(?:\\?"|\\x22)SNlM0e(?:\\?"|\\x22)\s*:\s*(?:\\?"|\\x22)([^"\\]+)/) || [])[1] || '';
+    const gaia = (text.match(/(?:\\?"|\\x22)S06Grb(?:\\?"|\\x22)\s*:\s*(?:\\?"|\\x22)(\d{6,25})(?:\\?"|\\x22)/) || [])[1] || '';
+
+    // Google WIZ 页面标准字段：oPEP7c 为当前登录用户的精确邮箱
+    let email = (text.match(/(?:\\?"|\\x22)oPEP7c(?:\\?"|\\x22)\s*:\s*(?:\\?"|\\x22)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?:\\?"|\\x22)/) || [])[1] || '';
+    if (!email) {
+      const matches = text.matchAll(/(?:\\?"|\\x22)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?:\\?"|\\x22)/g);
+      for (const m of matches) {
+        const candidate = m[1];
+        if (!IGNORED_EMAIL_PATTERN.test(candidate)) {
+          email = candidate;
+          break;
+        }
+      }
+    }
+
+    const signinRedirect = /accounts\.google\.com\/(v3\/signin|ServiceLogin|AccountChooser|InteractiveLogin)/i.test(String(finalUrl || ''));
+    // 注意：已登录的 myaccount / one / play 页面本身往往带有「添加其他账号」的 ServiceLogin 链接，
+    // 不能用简单的 text.includes('ServiceLogin') 判未登录，只识别真正的 AccountsSignInUi 页面！
+    const isSignInUi = text.includes('/v3/signin/_/AccountsSignInUi')
+      || text.includes('Im6cmf":"/v3/signin');
+    const urlAuthuser = extractUrlAuthuser(finalUrl);
+    const loggedIn = !signinRedirect && !isSignInUi && (Boolean(gaia) || (Boolean(signal) && Boolean(email)));
+
+    return {
+      signal,
+      gaia,
+      email,
+      urlAuthuser,
+      signinRedirect,
+      loginMarker: isSignInUi ? 'AccountsSignInUi' : '',
+      loggedIn,
+      finalUrl: String(finalUrl || ''),
+    };
+  }
+
+  function parseAccountChooserHtml(html) {
+    const text = String(html || '');
+    if (!text) return [];
+
+    // 若页面直接内嵌了 gaia.l.a.r 结构，优先复用标准解析器
+    const gaiaBlock = text.match(/\[\s*(?:\\x22|")gaia\.l\.a\.r(?:\\x22|")[\s\S]{10,20000}?\]\s*\]/);
+    if (gaiaBlock) {
+      const parsed = parseListAccountsResponse(gaiaBlock[0]);
+      if (parsed.length) return parsed;
+    }
+
+    const seen = new Set();
+    const out = [];
+    const attrMatches = text.matchAll(/data-(?:identifier|email)=["']([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})["']/gi);
+    for (const m of attrMatches) {
+      const email = m[1].trim();
+      const key = email.toLowerCase();
+      if (!email || seen.has(key) || IGNORED_EMAIL_PATTERN.test(email)) continue;
+      seen.add(key);
+      out.push({ email, name: '', gaia: '' });
+    }
+    return out;
+  }
+
+  async function listAccountsViaOpenTab() {
+    if (!chrome.tabs || !chrome.tabs.query || !chrome.scripting || !chrome.scripting.executeScript) {
+      return [];
+    }
+    const tabs = await new Promise(resolve => {
+      chrome.tabs.query({ url: 'https://accounts.google.com/*' }, list => {
+        if (chrome.runtime.lastError) return resolve([]);
+        resolve(list || []);
+      });
+    });
+    const tab = (tabs || []).find(t => t && Number.isInteger(t.id));
+    if (!tab) return [];
+
+    const rawText = await new Promise(resolve => {
+      chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: async () => {
+          try {
+            const res = await fetch('https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&mo=1&json=standard', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: ' ',
+            });
+            if (!res.ok) return '';
+            return await res.text();
+          } catch {
+            return '';
+          }
+        },
+      }, results => {
+        if (chrome.runtime.lastError) return resolve('');
+        resolve((results && results[0] && results[0].result) || '');
+      });
+    });
+
+    return rawText ? parseListAccountsResponse(rawText) : [];
+  }
+
+  async function probeAccountSlot(slotIndex) {
+    // myaccount.google.com 对所有 Google 账号（含 Workspace / 无 Google One 账号）均有效，
+    // 且不会因为地区/订阅资格跳到营销页；若未取到再回退 one.google.com。
+    const candidates = [
+      `https://myaccount.google.com/u/${slotIndex}/`,
+      `https://one.google.com/u/${slotIndex}/ai`,
+    ];
+
+    let best = null;
+    for (const url of candidates) {
+      try {
+        const res = await fetch(url, { credentials: 'include', redirect: 'follow' });
+        const html = await res.text();
+        const identity = extractPageIdentity(html, res.url || url);
+        const item = {
+          authuser: slotIndex,
+          status: res.status,
+          ...identity,
+        };
+        if (res.status === 429) {
+          return { ...item, ratelimited: true };
+        }
+        // 若已重定向到登录页或跳回其它槽位（如 u/0），直接返回，无需继续请求兜底页
+        if (identity.signinRedirect || (slotIndex > 0 && identity.urlAuthuser !== null && identity.urlAuthuser !== slotIndex)) {
+          return item;
+        }
+        if (identity.email || identity.gaia) {
+          return item;
+        }
+        best = item;
+      } catch (e) {
+        best = best || { authuser: slotIndex, error: e.message, loggedIn: false, email: '', gaia: '' };
+      }
+    }
+    return best || { authuser: slotIndex, loggedIn: false, email: '', gaia: '' };
+  }
+
+  async function discoverAccountsBySlotProbing(options = {}) {
+    const maxSlots = Number.isInteger(options.maxSlots) ? options.maxSlots : MAX_ACCOUNT_SLOTS;
+    const batchSize = Number.isInteger(options.batchSize) ? options.batchSize : SLOT_PROBE_BATCH_SIZE;
+    const accounts = [];
+    const seenGaias = new Set();
+    const seenEmails = new Set();
+    let consecutiveMisses = 0;
+
+    for (let start = 0; start < maxSlots; start += batchSize) {
+      const indices = [];
+      for (let i = start; i < Math.min(start + batchSize, maxSlots); i += 1) {
+        indices.push(i);
+      }
+      const batchResults = await Promise.all(indices.map(idx => probeAccountSlot(idx)));
+
+      let shouldStop = false;
+      for (const slot of batchResults) {
+        if (!slot || slot.ratelimited) {
+          shouldStop = true;
+          break;
+        }
+
+        // Google 对越界槽位（i > 0）通常会 302 回 u/0 或返回已出现过的默认账号
+        if (slot.authuser > 0 && slot.urlAuthuser !== null && slot.urlAuthuser !== slot.authuser) {
+          shouldStop = true;
+          break;
+        }
+
+        const normEmail = String(slot.email || '').trim().toLowerCase();
+        const normGaia = String(slot.gaia || '').trim();
+
+        if ((normGaia && seenGaias.has(normGaia)) || (normEmail && seenEmails.has(normEmail))) {
+          shouldStop = true;
+          break;
+        }
+
+        if (!slot.loggedIn || (!normEmail && !normGaia)) {
+          consecutiveMisses += 1;
+          if (slot.authuser === 0 || consecutiveMisses >= 2) {
+            shouldStop = true;
+            break;
+          }
+          continue;
+        }
+
+        consecutiveMisses = 0;
+        if (normGaia) seenGaias.add(normGaia);
+        if (normEmail) seenEmails.add(normEmail);
+
+        accounts.push({
+          authuser: slot.authuser,
+          email: slot.email || `Google 账号 (u/${slot.authuser})`,
+          name: '',
+          avatar: '',
+          gaia: normGaia,
+          signedIn: true,
+          isDefault: slot.authuser === 0,
+          needsReauth: false,
+          valid: true,
+        });
+      }
+
+      if (shouldStop) break;
+    }
+
+    return accounts;
+  }
+
+  async function listAccounts(options = {}) {
+    let accounts = [];
+    let source = '';
+    let lastError = '';
+
+    // 策略 1：若浏览器已打开 accounts.google.com 标签页，同源调用 ListAccounts（零 Origin 拦截，最全最快）
+    try {
+      const tabAccounts = await listAccountsViaOpenTab();
+      if (tabAccounts.length) {
+        accounts = tabAccounts;
+        source = 'ListAccounts(tab)';
+      }
+    } catch (_) { /* ignore */ }
+
+    // 策略 2：尝试 Service Worker 直连 ListAccounts
+    if (!accounts.length) {
+      for (const endpoint of LIST_ACCOUNTS_ENDPOINTS) {
+        try {
+          const res = await fetch(endpoint.url, endpoint.init);
+          const text = await res.text();
+          if (res.ok) {
+            const parsed = parseListAccountsResponse(text);
+            if (parsed.length) {
+              accounts = parsed;
+              source = 'ListAccounts';
+              break;
+            }
+          } else {
+            lastError = `ListAccounts HTTP ${res.status}`;
+          }
+        } catch (e) {
+          lastError = e.message;
+        }
+      }
+    }
+
+    // 策略 3：并行多槽位探测（u/0, u/1, u/2, ...）——绕过扩展 POST Origin: chrome-extension:// 限制
+    if (!accounts.length && options.fallbackProbe !== false) {
+      try {
+        const probedAccounts = await discoverAccountsBySlotProbing({
+          maxSlots: options.maxSlots,
+          batchSize: options.batchSize,
+        });
+        if (probedAccounts.length) {
+          accounts = probedAccounts;
+          source = 'multi_slot_probe';
+        }
+      } catch (e) {
+        lastError = lastError || e.message;
+      }
+    }
+
+    // 补充：若通过多槽位探测拿到账户，尝试用 AccountChooser 补充显示名（不阻塞失败）
+    if (source === 'multi_slot_probe' && options.enrichFromChooser !== false) {
+      try {
+        const chooserRes = await fetch(
+          'https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fone.google.com%2F',
+          { credentials: 'include', redirect: 'follow' }
+        );
+        if (chooserRes.ok) {
+          const chooserAccounts = parseAccountChooserHtml(await chooserRes.text());
+          const byEmail = new Map(chooserAccounts.map(a => [a.email.toLowerCase(), a]));
+          for (const acc of accounts) {
+            const match = byEmail.get(String(acc.email || '').toLowerCase());
+            if (match) {
+              if (!acc.name && match.name) acc.name = match.name;
+              if (!acc.gaia && match.gaia) acc.gaia = match.gaia;
+            }
+          }
+        }
+      } catch (_) { /* ignore */ }
+    }
+
+    // 标注当前 Play Store 活跃账号
+    try {
+      const cookies = await collectAll();
+      const playActive = parsePlayActiveAccount(cookies);
+      if (playActive.email || playActive.gaia) {
+        for (const acc of accounts) {
+          acc.isPlayActive = Boolean(
+            (playActive.gaia && acc.gaia && acc.gaia === playActive.gaia)
+            || (playActive.email && acc.email && acc.email.toLowerCase() === playActive.email)
+          );
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    const stored = await getSelectedAccount().catch(() => null);
+    let selected = resolveAccount(stored, accounts);
+    if (!selected && accounts.length) {
+      selected = accounts.find(a => a.isPlayActive && a.valid)
+        || accounts.find(a => a.valid)
+        || accounts[0];
+    }
+
+    return {
+      accounts,
+      selected,
+      source: source || (accounts.length ? 'ListAccounts' : 'none'),
+      fetchedAt: new Date().toISOString(),
+      error: accounts.length ? '' : lastError,
+    };
+  }
+
+  async function syncOpenGoogleTabs(account) {
+    if (!chrome.tabs || !chrome.tabs.query || !chrome.tabs.update) return [];
+    const tabs = await new Promise(resolve => {
+      chrome.tabs.query({}, list => {
+        if (chrome.runtime.lastError) return resolve([]);
+        resolve(list || []);
+      });
+    });
+    const hostToKey = {
+      'play.google.com': 'play',
+      'one.google.com': 'one',
+      'payments.google.com': 'payments',
+      'gemini.google.com': 'gemini',
+    };
+    const synced = [];
+    for (const tab of tabs) {
+      if (!tab || !tab.id || !tab.url) continue;
+      let parsed;
+      try { parsed = new URL(tab.url); } catch { continue; }
+      const key = hostToKey[parsed.hostname];
+      if (!key) continue;
+      const targetUrl = buildSiteUrl(key, account);
+      if (!targetUrl) continue;
+      try {
+        await new Promise((resolve, reject) => {
+          chrome.tabs.update(tab.id, { url: targetUrl }, updated => {
+            if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+            else resolve(updated);
+          });
+        });
+        synced.push({ key, tabId: tab.id, url: targetUrl });
+      } catch (_) { /* ignore single tab failure */ }
+    }
+    return synced;
+  }
+
+  async function switchAccount(target, options = {}) {
+    const accounts = Array.isArray(options.accounts)
+      ? options.accounts
+      : (await listAccounts({ fallbackProbe: true })).accounts;
+
+    const resolved = resolveAccount(target, accounts);
+    if (!resolved) {
+      const desc = typeof target === 'object'
+        ? (target.email || target.gaia || `u/${target.authuser}`)
+        : String(target ?? '');
+      throw new Error(`未在当前浏览器已登录的 Google 账户中找到目标账号：${desc || '未知'}`);
+    }
+
+    resetProbeCache();
+
+    // 账号在 ListAccounts 中已标记为失效/需重新登录
+    if (resolved.needsReauth) {
+      const loginUrl = buildSiteUrl('accounts', resolved);
+      await setSelectedAccount(resolved);
+      if (options.openLoginIfNeeded) {
+        await openSites(['accounts'], { account: resolved });
+      }
+      return {
+        ok: false,
+        switched: false,
+        needsReauth: true,
+        account: resolved,
+        loginUrl,
+        syncedTabs: [],
+        error: `账号 ${resolved.email} 会话已失效，请先重新登录该账号`,
+      };
+    }
+
+    // 1) 探测 one.google.com/u/{authuser}/ai，刷新 SIDCC 并核验真实邮箱/GAIA
+    const oneProbe = await probe({ account: resolved, skipCookies: true });
+    const identity = verifyAccountIdentity(resolved, oneProbe);
+
+    // 合并最新探测到的 gaia/email
+    const enriched = {
+      ...resolved,
+      gaia: resolved.gaia || oneProbe.gaia || '',
+      email: resolved.email || oneProbe.email || '',
+    };
+
+    if (oneProbe.finalUrl && /accounts\.google\.com\/(v3\/signin|ServiceLogin)/i.test(oneProbe.finalUrl)) {
+      const loginUrl = buildSiteUrl('accounts', enriched);
+      await setSelectedAccount(enriched);
+      return {
+        ok: false,
+        switched: false,
+        needsReauth: true,
+        account: enriched,
+        probe: oneProbe,
+        loginUrl,
+        syncedTabs: [],
+        error: `账号 ${enriched.email}（u/${enriched.authuser}）已掉登录，请重新登录该账号`,
+      };
+    }
+
+    if (identity.mismatch) {
+      return {
+        ok: false,
+        switched: false,
+        mismatch: true,
+        account: enriched,
+        actual: { email: oneProbe.email || '', gaia: oneProbe.gaia || '' },
+        probe: oneProbe,
+        syncedTabs: [],
+        error: `账号校验防串号拦截：${identity.reason}。请刷新账户列表后重试。`,
+      };
+    }
+
+    // 2) 同步 play.google.com 的活跃账号上下文（刷新 OSID / __Secure-OSID / PLAY_ACTIVE_ACCOUNT）
+    let playOk = false;
+    let playStatus = 0;
+    let playFinalUrl = '';
+    try {
+      const playUrl = buildSiteUrl('play', enriched);
+      const r = await fetch(playUrl, { credentials: 'include', redirect: 'follow' });
+      const html = await r.text();
+      playStatus = r.status;
+      playFinalUrl = r.url || playUrl;
+      const playIdentity = extractPageIdentity(html, playFinalUrl);
+      playOk = r.ok && !playIdentity.signinRedirect && !playIdentity.loginMarker
+        && (Boolean(playIdentity.signal) || Boolean(playIdentity.gaia));
+    } catch (_) {
+      playOk = false;
+    }
+
+    // 3) 可选：把当前已打开的 Google 服务标签页同步切到目标账户
+    const syncedTabs = options.syncTabs ? await syncOpenGoogleTabs(enriched) : [];
+
+    // 4) 可选：打开指定站点到目标账户
+    if (Array.isArray(options.openSites) && options.openSites.length) {
+      await openSites(options.openSites, { account: enriched });
+    }
+
+    const verified = identity.matched || Boolean(oneProbe.loggedIn);
+    await setSelectedAccount(enriched);
+
+    const warning = enriched.authuser > 0
+      ? `当前已精准选中并同步多账号槽位 u/${enriched.authuser}（${enriched.email}）。导出结果将包含 authuser=${enriched.authuser} 与 Play 活跃账号状态；若下游脚本仅读取 u/0，建议使用独立浏览器配置文件单独登录此账号。`
+      : '';
+
+    return {
+      ok: true,
+      switched: true,
+      verified,
+      account: { ...enriched, verified },
+      probe: oneProbe,
+      playOk,
+      playStatus,
+      playFinalUrl,
+      syncedTabs,
+      warning,
+    };
+  }
+
+  function summarize(cookies, creds, options = {}) {
+    const account = options && options.account ? options.account : null;
     const hasSapisid = Boolean(creds.SAPISID || creds['__Secure-1PAPISID'] || creds['__Secure-3PAPISID']);
 
     // 关键 cookie 逐项点名：这些缺任何一个，Python 侧都会掉进登录页或无法结算。
@@ -465,10 +1191,11 @@ const GoogleCreds = (() => {
       .filter(key => domainMissingMap.has(key))
       .map(key => {
         const site = siteByKey(key) || { key, host: `${key}.google.com`, url: `https://${key}.google.com`, label: key, why: '' };
+        const targetUrl = siteByKey(key) ? buildSiteUrl(site, account) : site.url;
         return {
           key: site.key,
           host: site.host,
-          url: site.url,
+          url: targetUrl,
           label: site.label || site.host,
           why: site.why || '',
           missing: domainMissingMap.get(key),
@@ -513,9 +1240,63 @@ const GoogleCreds = (() => {
 
 
   async function capture(options = {}) {
+    let resolvedAccount = null;
+    let multiAccountWarning = '';
+
+    // 当显式指定目标账户时，先执行精准定位、防串号核验并同步 play/one 会话上下文
+    if (options && options.account) {
+      if (options.switchBeforeCapture !== false) {
+        const switched = await switchAccount(options.account, {
+          syncTabs: Boolean(options.syncTabs),
+          accounts: options.accounts,
+        });
+        if (!switched.ok) {
+          if (switched.needsReauth) {
+            const loginUrl = switched.loginUrl || buildSiteUrl('accounts', switched.account || options.account);
+            const acc = switched.account || options.account;
+            return {
+              provider: 'google',
+              capturedAt: new Date().toISOString(),
+              purpose: 'google_one_subscription_cancel',
+              exportAllowed: false,
+              needsLogin: true,
+              needsReauth: true,
+              account: acc,
+              missingCookies: ['当前所选账号登录态失效'],
+              missingDomains: [{
+                key: 'accounts',
+                host: 'accounts.google.com',
+                url: loginUrl,
+                label: `重新登录 ${acc.email || '目标账号'}`,
+                why: '刷新该指定 Google 账号的有效登录会话',
+                missing: ['有效会话'],
+              }],
+              missingSites: ['accounts'],
+              message: switched.error || '目标账号需要重新登录',
+            };
+          }
+          throw new Error(switched.error || '切换到目标 Google 账号失败');
+        }
+        resolvedAccount = switched.account;
+        multiAccountWarning = switched.warning || '';
+      } else {
+        resolvedAccount = {
+          authuser: normalizeAuthuser(options.account.authuser),
+          email: String(options.account.email || '').trim(),
+          name: String(options.account.name || '').trim(),
+          gaia: String(options.account.gaia || '').trim(),
+          isDefault: Boolean(options.account.isDefault),
+          verified: Boolean(options.account.verified),
+        };
+        if (resolvedAccount.authuser !== null && resolvedAccount.authuser > 0) {
+          multiAccountWarning = `当前为多账号槽位 u/${resolvedAccount.authuser}（${resolvedAccount.email}），导出已附带 authuser 元信息。`;
+        }
+      }
+    }
+
     const cookies = await collectAll();
     const creds = pickCredentials(cookies);
-    const summary = summarize(cookies, creds);
+    const summary = summarize(cookies, creds, { account: resolvedAccount });
 
     if (!cookies.length) {
       throw new Error('当前扩展上下文未读到 Google Cookie。请检查扩展的 Google 网站访问权限，并确认插件与已登录页面位于同一浏览器配置文件；无痕窗口需单独允许扩展运行。');
@@ -529,6 +1310,7 @@ const GoogleCreds = (() => {
         purpose: 'google_one_subscription_cancel',
         exportAllowed: false,
         needsLogin: true,
+        account: resolvedAccount,
         summary,
         missingCookies: summary.missingCookies,
         missingDomains: summary.missingDomains,
@@ -537,16 +1319,19 @@ const GoogleCreds = (() => {
       };
     }
 
+    const exportMeta = resolvedAccount ? { account: resolvedAccount } : null;
     const payload = {
       provider: 'google',
       capturedAt: new Date().toISOString(),
       purpose: 'google_one_subscription_cancel',
       exportAllowed: true,
       needsLogin: false,
+      ...(resolvedAccount ? { account: resolvedAccount } : {}),
+      ...(multiAccountWarning ? { multiAccountWarning } : {}),
       summary,
       credentials: creds,
       cookieHeader: toCookieHeader(cookies),
-      cookiesTxt: toNetscape(cookies),
+      cookiesTxt: toNetscape(cookies, exportMeta),
       cookies: cookies.map(c => ({
         domain: c.domain,
         name: c.name,
@@ -559,7 +1344,7 @@ const GoogleCreds = (() => {
         session: c.session,
         expirationDate: c.expirationDate || null,
       })),
-      python: toPythonLiteral(cookies),
+      python: toPythonLiteral(cookies, exportMeta),
       roles: DOMAIN_COOKIES,
     };
 
@@ -567,6 +1352,11 @@ const GoogleCreds = (() => {
       [LAST_EXPORT_KEY]: {
         capturedAt: payload.capturedAt,
         summary,
+        account: resolvedAccount ? {
+          email: resolvedAccount.email,
+          gaia: resolvedAccount.gaia,
+          authuser: resolvedAccount.authuser,
+        } : null,
         script: options.script || 'google_one_daichong.py',
       },
     });
@@ -586,33 +1376,35 @@ const GoogleCreds = (() => {
     return SITE_TARGETS.find(site => site.key === key) || null;
   }
 
-  async function openSites(keys) {
+  async function openSites(keys, options = {}) {
     // 只开 autoOpen 的站点：像 accounts 这种「本来就没有会话」的域，打开只是把人送去登录页，
     // 还会连带把后续探测推到限流区。
+    const account = options && options.account ? options.account : null;
     const list = (keys || [])
       .map(siteByKey)
       .filter(site => site && site.autoOpen !== false);
     const opened = [];
     for (const site of list) {
+      const targetUrl = buildSiteUrl(site, account) || site.url;
       // 双重保险：表里就算写错，也不允许把内部端点当页面打开
-      const reason = rejectOpenReason(site.url, { allowLoginPage: site.allowLoginPage === true });
+      const reason = rejectOpenReason(targetUrl, { allowLoginPage: site.allowLoginPage === true });
       if (reason) {
-        opened.push({ key: site.key, url: site.url, error: reason });
+        opened.push({ key: site.key, url: targetUrl, error: reason });
         continue;
       }
       try {
         // 复用已开着的标签，避免每次点都新开一堆
-        const existing = await chrome.tabs.query({ url: `${new URL(site.url).origin}/*` });
+        const existing = await chrome.tabs.query({ url: `${new URL(targetUrl).origin}/*` });
         if (existing && existing.length) {
           const tab = existing[0];
-          await chrome.tabs.update(tab.id, { url: site.url, active: true });
-          opened.push({ key: site.key, url: site.url, tabId: tab.id, reused: true });
+          await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
+          opened.push({ key: site.key, url: targetUrl, tabId: tab.id, reused: true });
         } else {
-          const tab = await chrome.tabs.create({ url: site.url, active: opened.length === 0 });
-          opened.push({ key: site.key, url: site.url, tabId: tab.id, reused: false });
+          const tab = await chrome.tabs.create({ url: targetUrl, active: opened.length === 0 });
+          opened.push({ key: site.key, url: targetUrl, tabId: tab.id, reused: false });
         }
       } catch (e) {
-        opened.push({ key: site.key, url: site.url, error: e.message });
+        opened.push({ key: site.key, url: targetUrl, error: e.message });
       }
     }
     if (opened.length) {
@@ -620,6 +1412,7 @@ const GoogleCreds = (() => {
         googlePendingSites: {
           openedAt: new Date().toISOString(),
           sites: opened.map(o => o.key),
+          account: account ? { email: account.email, authuser: account.authuser, gaia: account.gaia } : null,
         },
       });
     }
@@ -1087,28 +1880,43 @@ const GoogleCreds = (() => {
   // 3) 实时态（给 popup 显示「现在登的是谁」）
   // ---------------------------------------------------------------
 
-  async function probe() {
-    const out = { signal: '', hasSapisid: false, hasStrong: false, domains: [] };
+  async function probe(options = {}) {
+    const account = options && options.account ? options.account : null;
+    const authuser = normalizeAuthuser(
+      options && options.authuser !== undefined ? options.authuser : (account && account.authuser)
+    );
+    const targetAuthuser = authuser !== null ? authuser : 0;
+    const targetUrl = `https://one.google.com/u/${targetAuthuser}/ai`;
+    const out = {
+      authuser: targetAuthuser,
+      signal: '',
+      hasSapisid: false,
+      hasStrong: false,
+      domains: [],
+    };
     try {
-      const r = await fetch('https://one.google.com/u/0/ai', { credentials: 'include', redirect: 'follow' });
+      const r = await fetch(targetUrl, { credentials: 'include', redirect: 'follow' });
       const text = await r.text();
+      const identity = extractPageIdentity(text, r.url || targetUrl);
       out.status = r.status;
-      out.signal = (text.match(/"SNlM0e\\?"\s*:\s*\\?"([^"\\]+)/) || [])[1] || '';
-      out.gaia = (text.match(/"S06Grb\\?"\s*:\s*\\?"(\d{6,25})/) || [])[1] || '';
-      out.email = (text.match(/"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"/) || [])[1] || '';
-      out.loggedIn = Boolean(out.signal) && !/accounts\.google\.com\/v3\/signin/.test(r.url);
-      out.finalUrl = r.url;
+      out.signal = identity.signal;
+      out.gaia = identity.gaia;
+      out.email = identity.email;
+      out.loggedIn = identity.loggedIn;
+      out.finalUrl = identity.finalUrl;
     } catch (e) {
       out.error = e.message;
     }
-    const cookies = await collectAll();
-    const creds = pickCredentials(cookies);
-    const nameSet = new Set(cookies.map(c => c.name));
-    out.criticalPresent = CRITICAL_COOKIE_NAMES.filter(n => nameSet.has(n));
-    out.criticalMissing = CRITICAL_COOKIE_NAMES.filter(n => !nameSet.has(n));
-    out.hasSapisid = Boolean(creds.SAPISID || creds['__Secure-1PAPISID'] || creds['__Secure-3PAPISID']);
-    out.hasStrong = Boolean(creds.SID && creds.HSID && creds.SSID);
-    out.domains = [...new Set(cookies.map(c => normalizeDomain(c.domain)))].sort();
+    if (!options.skipCookies) {
+      const cookies = await collectAll();
+      const creds = pickCredentials(cookies);
+      const nameSet = new Set(cookies.map(c => c.name));
+      out.criticalPresent = CRITICAL_COOKIE_NAMES.filter(n => nameSet.has(n));
+      out.criticalMissing = CRITICAL_COOKIE_NAMES.filter(n => !nameSet.has(n));
+      out.hasSapisid = Boolean(creds.SAPISID || creds['__Secure-1PAPISID'] || creds['__Secure-3PAPISID']);
+      out.hasStrong = Boolean(creds.SID && creds.HSID && creds.SSID);
+      out.domains = [...new Set(cookies.map(c => normalizeDomain(c.domain)))].sort();
+    }
     return out;
   }
 
@@ -1125,10 +1933,18 @@ const GoogleCreds = (() => {
     restoreBackup,
     clearBackup,
     probe,
+    listAccounts,
+    switchAccount,
+    getSelectedAccount,
+    setSelectedAccount,
+    buildSiteUrl,
     snapshotGoogleCookies,
     // 导出给测试用
     _internals: {
       toNetscape, toCookieHeader, toPythonLiteral, pickCredentials, classify, summarize, buildSetDetails,
+      parseListAccountsResponse, parsePlayActiveAccount, resolveAccount, verifyAccountIdentity,
+      buildSiteUrl, normalizeAuthuser, extractPageIdentity, extractUrlAuthuser,
+      parseAccountChooserHtml, discoverAccountsBySlotProbing,
       DOMAIN_COOKIES, AUTH_CORE_NAMES, FLOW_MAIN_NAMES, CRITICAL_COOKIE_NAMES, SESSION_CHECK_COOKIE_NAMES,
       __collectAllForTest: collectAll,
       SITE_TARGETS, NON_NAVIGABLE_PATTERNS, rejectOpenReason, siteByKey,

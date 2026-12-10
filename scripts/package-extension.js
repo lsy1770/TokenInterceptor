@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { loadOrCreatePrivateKey, packCrx3, verifyCrx3 } = require('./crx3');
 
 const root = path.resolve(__dirname, '..');
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
@@ -137,6 +138,17 @@ function buildZip(relativeFiles) {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
+function resolveKeyPath(argv) {
+  const keyFlagIndex = argv.indexOf('--key');
+  if (keyFlagIndex >= 0 && argv[keyFlagIndex + 1]) {
+    return path.resolve(root, argv[keyFlagIndex + 1]);
+  }
+  if (process.env.CRX_KEY_PATH) {
+    return path.resolve(root, process.env.CRX_KEY_PATH);
+  }
+  return path.join(root, 'keys', 'extension.pem');
+}
+
 const files = includeEntries.flatMap(collectFiles).sort();
 if (!files.includes('manifest.json')) {
   throw new Error('Packaged ZIP must contain manifest.json at root');
@@ -150,6 +162,27 @@ const latestZip = path.join(distDir, 'token-interceptor.zip');
 fs.writeFileSync(versionedZip, zipBuffer);
 fs.writeFileSync(latestZip, zipBuffer);
 
-console.log(`packaged ${files.length} files (${zipBuffer.length} bytes):`);
-console.log(`  - ${path.relative(root, versionedZip)}`);
-console.log(`  - ${path.relative(root, latestZip)}`);
+const keyPath = resolveKeyPath(process.argv.slice(2));
+const { privateKeyPem, created: keyCreated } = loadOrCreatePrivateKey(keyPath);
+const crxResult = packCrx3(zipBuffer, privateKeyPem);
+const verification = verifyCrx3(crxResult.buffer);
+
+const versionedCrx = path.join(distDir, `token-interceptor-v${version}.crx`);
+const latestCrx = path.join(distDir, 'token-interceptor.crx');
+
+fs.writeFileSync(versionedCrx, crxResult.buffer);
+fs.writeFileSync(latestCrx, crxResult.buffer);
+
+console.log(`packaged ${files.length} files:`);
+console.log(`  ZIP (${zipBuffer.length} bytes):`);
+console.log(`    - ${path.relative(root, versionedZip)}`);
+console.log(`    - ${path.relative(root, latestZip)}`);
+console.log(`  CRX3 (${crxResult.buffer.length} bytes, verified, Extension ID: ${verification.extensionId}):`);
+console.log(`    - ${path.relative(root, versionedCrx)}`);
+console.log(`    - ${path.relative(root, latestCrx)}`);
+console.log(`  Signing key: ${path.relative(root, keyPath)}${keyCreated ? ' (newly generated; keep it to preserve Extension ID across updates)' : ' (reused)'}`);
+console.log('');
+console.log('拖拽安装步骤：');
+console.log('  1. 打开 chrome://extensions/ 或 edge://extensions/');
+console.log('  2. 打开「开发者模式」开关');
+console.log(`  3. 直接把 ${path.relative(root, latestCrx)} 拖进浏览器扩展管理页面并点击「添加扩展程序」`);

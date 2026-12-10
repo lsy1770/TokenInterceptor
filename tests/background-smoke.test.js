@@ -40,6 +40,36 @@ global.importScripts = (...files) => {
 };
 global.fetch = async (url, options) => {
   fetchCalls.push({ url, options });
+  if (String(url).includes('accounts.google.com/ListAccounts')) {
+    return {
+      ok: true,
+      status: 200,
+      url: String(url),
+      async text() {
+        return ')]}\'\n["gaia.l.a.r",[["gaia.l.a",1,"Primary","primary@gmail.com","",1,1,0,null,1,"100000000000000000001"],["gaia.l.a",1,"Second","second@gmail.com","",1,0,0,null,1,"100000000000000000002"]]]';
+      }
+    };
+  }
+  if (String(url).includes('one.google.com/u/1/ai')) {
+    return {
+      ok: true,
+      status: 200,
+      url: String(url),
+      async text() {
+        return '"SNlM0e":"tok","S06Grb":"100000000000000000002","second@gmail.com"';
+      }
+    };
+  }
+  if (String(url).includes('play.google.com/store/account/subscriptions?authuser=1')) {
+    return {
+      ok: true,
+      status: 200,
+      url: String(url),
+      async text() {
+        return '"SNlM0e":"playtok"';
+      }
+    };
+  }
   if (String(url).includes('/oauth2/v2/userinfo')) {
     return {
       ok: true,
@@ -213,6 +243,20 @@ function sendMessage(message) {
   assert.equal(claudeSets.length, 2);
   assert.ok(claudeSets.every(call => call.value === claudeSessionKey));
   assert.deepEqual(claudeSets.map(call => call.url).sort(), ['https://claude.ai/', 'https://claude.com/']);
+
+  const googleAccounts = await sendMessage({ type: 'GOOGLE_LIST_ACCOUNTS' });
+  assert.equal(googleAccounts.ok, true);
+  assert.equal(googleAccounts.accounts.length, 2);
+  assert.equal(googleAccounts.accounts[1].email, 'second@gmail.com');
+
+  const googleSwitched = await sendMessage({
+    type: 'GOOGLE_SWITCH_ACCOUNT',
+    account: { email: 'second@gmail.com' },
+    syncTabs: false
+  });
+  assert.equal(googleSwitched.ok, true);
+  assert.equal(googleSwitched.account.authuser, 1);
+  assert.equal(googleSwitched.verified, true);
 
   const unknown = await sendMessage({ type: 'INVITE_GET_CONFIG' });
   assert.equal(unknown.ok, false);
