@@ -104,7 +104,7 @@
         </section>
 
         <section id="openai-tab-session" class="subtab-panel form-panel">
-          <div class="notice info">在本机写入 chatgpt.com 登录 Cookie。导入会覆盖当前 ChatGPT 登录状态。</div>
+          <div class="notice info">在本机写入 chatgpt.com 登录 Cookie。导入会先清除旧会话与上一账号 Cookie，再写入新 Session（保留 Cloudflare 验证状态）。</div>
           <label class="field"><span>Session JSON / sessionToken</span><textarea id="sessionPayload" rows="6" placeholder='{"sessionToken":"eyJ...","accessToken":"eyJ..."}'></textarea></label>
           <label class="check-row"><input id="openChatGPTAfterImport" type="checkbox" checked><span>导入成功后打开 ChatGPT</span></label>
           <button id="importSession" class="button button-primary button-wide" type="button">导入并登录</button>

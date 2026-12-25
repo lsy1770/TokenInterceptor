@@ -318,7 +318,7 @@ $('importSession').addEventListener('click', async () => {
   const button = $('importSession');
   const status = $('sessionStatus');
   setButtonBusy(button, true, '正在导入...', '导入并登录');
-  status.textContent = '正在写入 chatgpt.com Cookie...';
+  status.textContent = '正在清理旧 Cookie 并写入 chatgpt.com Session...';
   const response = await send('IMPORT_CHATGPT_SESSION', {
     payload,
     openChatGPT: $('openChatGPTAfterImport').checked

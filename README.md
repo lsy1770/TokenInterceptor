@@ -66,7 +66,7 @@ OpenAI、Claude、Antigravity 和 Grok 均无需填写额外配置。
 
 - 从 OpenAI 页面响应中捕获 Token。
 - 手动输入 authorization code 和 code verifier。
-- 导入 ChatGPT `sessionToken` 并写入本机登录 Cookie。
+- 导入 ChatGPT `sessionToken` 并写入本机登录 Cookie；导入前自动清理所有作用域的旧会话 Cookie 与上一账号的身份 Cookie，避免切换账号后重复分片或串号。
 - 将最多 20 条历史记录导出为 TXT 或 JSON。
 
 ### Claude

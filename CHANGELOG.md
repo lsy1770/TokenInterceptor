@@ -2,6 +2,16 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning where practical.
 
+## 4.6.1
+
+### Fixed
+
+- **ChatGPT Session 重复导入/切换账号后登录态丢失**：
+  - 导入前彻底清除 chatgpt.com 下所有作用域（host-only 与 `.chatgpt.com`）的 `__Secure-next-auth.session-token`、`__Secure-authjs.session-token` 及 legacy 分片 Cookie，避免旧分片与服务端轮换的新分片同名并存；此前 Cookie 头中同时携带两份 token，服务端解析到靠前的旧 token 后，重新加载页面（`?refresh_account=true`）会被判为未登录，而 Bearer API 仍可正常返回，掩盖了问题。
+  - 导入的 Session Cookie 改为写入与 ChatGPT 服务端 `Set-Cookie` 一致的 `Domain=.chatgpt.com` 作用域，并采用服务端相同的 3933 字符分片长度，使服务端轮换后的新 Cookie 原地覆盖导入 Cookie，不再产生重复分片。
+  - 导入时同步清除上一账号残留的账号态 Cookie（`oai-client-auth-info`、`_puid`、`oai-sc`、`oai-gn`、`oai-client-session-epoch`、`codex_sidebar_layout`、`codex_sidebar_health_position`、`oai-home-model-picker-hint`、`oai_pl_permission_state`、`oai-pp-*`、`oai-tpp-*` 等），保留 `oai-did` 与 Cloudflare 验证 Cookie（`cf_clearance` 等），避免页面显示上一账号信息或重复触发人机验证。
+  - 导出 Session token 时按 Cookie 作用域分组拼接分片，优先读取服务端轮换后的 `.chatgpt.com` 域 Cookie，避免与遗留 host-only 分片混拼导致导出损坏。
+
 ## 4.6.0
 
 ### Added

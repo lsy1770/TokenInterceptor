@@ -15,6 +15,26 @@ const cookieStore = {
   'anthropic-device-id': { name: 'anthropic-device-id', value: 'device-123' },
   'routingHint': { name: 'routingHint', value: 'hint-123' }
 };
+const storedCookies = [];
+function cookieMatchesUrl(cookie, urlString) {
+  let url;
+  try { url = new URL(urlString); } catch { return false; }
+  const host = url.hostname.toLowerCase();
+  const cookieDomain = String(cookie.domain || '').replace(/^\./, '').toLowerCase();
+  if (!(cookieDomain === host || host.endsWith(`.${cookieDomain}`))) return false;
+  const cookiePath = String(cookie.path || '/');
+  const requestPath = url.pathname || '/';
+  return requestPath === cookiePath ||
+    requestPath.startsWith(cookiePath.endsWith('/') ? cookiePath : `${cookiePath}/`);
+}
+function seedCookie({ name, value = 'x', domain = '.chatgpt.com', path = '/', secure = true, storeId = '0' }) {
+  const cookie = { name, value, domain, path, secure, httpOnly: false, storeId };
+  const existing = storedCookies.findIndex(item =>
+    item.name === name && item.domain === domain && item.path === path);
+  if (existing >= 0) storedCookies[existing] = cookie;
+  else storedCookies.push(cookie);
+  return cookie;
+}
 const makeEvent = name => ({
   addListener(handler) { listeners[name] = handler; },
   removeListener() {}
@@ -129,10 +149,51 @@ global.chrome = {
     session: createStorageArea()
   },
   cookies: {
-    getAll(_details, callback) { callback([]); },
+    getAll(details, callback) {
+      let list = storedCookies.slice();
+      if (details && details.domain) {
+        const domain = String(details.domain).replace(/^\./, '').toLowerCase();
+        list = list.filter(cookie => {
+          const cookieDomain = String(cookie.domain || '').replace(/^\./, '').toLowerCase();
+          return cookieDomain === domain || cookieDomain.endsWith(`.${domain}`);
+        });
+      }
+      if (details && details.url) {
+        list = list.filter(cookie => cookieMatchesUrl(cookie, details.url));
+      }
+      callback(list);
+    },
     get(details, callback) { callback(cookieStore[details.name] || null); },
-    set(details, callback) { cookieSetCalls.push(details); callback({ ...details }); },
-    remove(_details, callback) { callback(true); }
+    set(details, callback) {
+      cookieSetCalls.push(details);
+      const host = new URL(details.url).hostname;
+      const cookie = {
+        name: details.name,
+        value: details.value,
+        domain: details.domain || host,
+        path: details.path || '/',
+        secure: details.secure !== false,
+        httpOnly: Boolean(details.httpOnly),
+        sameSite: details.sameSite,
+        expirationDate: details.expirationDate,
+        storeId: '0'
+      };
+      const existing = storedCookies.findIndex(item =>
+        item.name === cookie.name && item.domain === cookie.domain && item.path === cookie.path);
+      if (existing >= 0) storedCookies[existing] = cookie;
+      else storedCookies.push(cookie);
+      callback({ ...cookie });
+    },
+    remove(details, callback) {
+      const index = storedCookies.findIndex(cookie =>
+        cookie.name === details.name && cookieMatchesUrl(cookie, details.url));
+      if (index >= 0) {
+        const [removed] = storedCookies.splice(index, 1);
+        callback({ url: details.url, name: removed.name, storeId: removed.storeId || '0' });
+      } else {
+        callback(null);
+      }
+    }
   },
   tabs: {
     async query() { return []; },
@@ -257,6 +318,97 @@ function sendMessage(message) {
   assert.equal(googleSwitched.ok, true);
   assert.equal(googleSwitched.account.authuser, 1);
   assert.equal(googleSwitched.verified, true);
+
+  // ChatGPT Session import must clear all scoped session chunks and stale account cookies
+  const staleAccountCookieNames = [
+    'oai-client-auth-info', '_puid', 'oai-sc', 'oai-gn', 'oai-client-session-epoch',
+    'codex_sidebar_layout', 'codex_sidebar_health_position',
+    'oai-home-model-picker-hint', 'oai_pl_permission_state',
+    'oai-tpp-onboarding-completed-at', 'oai-pp-custom'
+  ];
+  seedCookie({ name: '__Secure-next-auth.session-token.0', value: 'host-old-0', domain: 'chatgpt.com' });
+  seedCookie({ name: '__Secure-next-auth.session-token.1', value: 'host-old-1', domain: 'chatgpt.com' });
+  seedCookie({ name: '__Secure-next-auth.session-token.2', value: 'host-old-2', domain: 'chatgpt.com' });
+  seedCookie({ name: '__Secure-next-auth.session-token.0', value: 'domain-old-0', domain: '.chatgpt.com' });
+  seedCookie({ name: '__Secure-next-auth.session-token.1', value: 'domain-old-1', domain: '.chatgpt.com' });
+  for (const name of staleAccountCookieNames) {
+    seedCookie({ name, value: 'old-account', domain: name === '_puid' ? '.chatgpt.com' : 'chatgpt.com' });
+  }
+  seedCookie({ name: 'oai-did', value: 'device-id', domain: 'chatgpt.com' });
+  seedCookie({ name: 'cf_clearance', value: 'cf-clearance', domain: '.chatgpt.com' });
+  seedCookie({ name: 'oai-hlib', value: 'true', domain: '.chatgpt.com' });
+  seedCookie({ name: '__Secure-next-auth.callback-url', value: 'https%3A%2F%2Fold', domain: 'chatgpt.com' });
+
+  const makeSessionToken = (tag, partLength = 1200) => {
+    const part = ch => ch.repeat(partLength);
+    return `eyJ${tag}.${part('a')}.${part('b')}.${part('c')}.${part('d')}`;
+  };
+  const firstSessionToken = makeSessionToken('one');
+  const firstImport = await sendMessage({
+    type: 'IMPORT_CHATGPT_SESSION',
+    payload: JSON.stringify({
+      sessionToken: firstSessionToken,
+      expires: '2099-01-01T00:00:00.000Z',
+      user: { email: 'first@example.com' }
+    }),
+    openChatGPT: false
+  });
+  assert.equal(firstImport.ok, true);
+  assert.equal(firstImport.email, 'first@example.com');
+  assert.equal(firstImport.chunkCount, 2);
+
+  const sessionCookies = storedCookies
+    .filter(cookie => cookie.name.startsWith('__Secure-next-auth.session-token'))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  assert.equal(sessionCookies.length, 2);
+  assert.ok(sessionCookies.every(cookie => cookie.domain === '.chatgpt.com'));
+  assert.deepEqual(sessionCookies.map(cookie => cookie.name),
+    ['__Secure-next-auth.session-token.0', '__Secure-next-auth.session-token.1']);
+  assert.equal(sessionCookies[0].value.length, 3933);
+  assert.equal(sessionCookies.map(cookie => cookie.value).join(''), firstSessionToken);
+
+  const remainingNames = storedCookies.map(cookie => cookie.name);
+  for (const name of staleAccountCookieNames) {
+    assert.equal(remainingNames.includes(name), false, `stale cookie kept: ${name}`);
+  }
+  for (const name of ['oai-did', 'cf_clearance', 'oai-hlib']) {
+    assert.equal(remainingNames.includes(name), true, `kept cookie missing: ${name}`);
+  }
+  const callbackCookie = storedCookies.find(cookie => cookie.name === '__Secure-next-auth.callback-url');
+  assert.equal(callbackCookie.domain, 'chatgpt.com');
+  assert.equal(callbackCookie.value, 'https%3A%2F%2Fchatgpt.com');
+
+  const sessionSetCalls = cookieSetCalls
+    .filter(call => call.name.startsWith('__Secure-next-auth.session-token'));
+  assert.ok(sessionSetCalls.every(call => call.domain === '.chatgpt.com'));
+  assert.ok(sessionSetCalls.every(call => call.url === 'https://chatgpt.com/'));
+
+  // Second import (account switch) replaces server-rotated chunks and clears newly stale identity cookies
+  seedCookie({ name: 'oai-client-auth-info', value: 'first-account', domain: 'chatgpt.com' });
+  seedCookie({ name: 'codex_sidebar_layout', value: 'first-account', domain: '.chatgpt.com' });
+  seedCookie({ name: '_puid', value: 'user-first', domain: '.chatgpt.com' });
+  const secondSessionToken = makeSessionToken('two');
+  const secondImport = await sendMessage({
+    type: 'IMPORT_CHATGPT_SESSION',
+    payload: JSON.stringify({ sessionToken: secondSessionToken, expires: '2099-01-01T00:00:00.000Z' }),
+    openChatGPT: false
+  });
+  assert.equal(secondImport.ok, true);
+  const afterSecond = storedCookies
+    .filter(cookie => cookie.name.startsWith('__Secure-next-auth.session-token'))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  assert.equal(afterSecond.length, 2);
+  assert.ok(afterSecond.every(cookie => cookie.domain === '.chatgpt.com'));
+  assert.equal(afterSecond.map(cookie => cookie.value).join(''), secondSessionToken);
+  assert.equal(storedCookies.some(cookie =>
+    ['oai-client-auth-info', 'codex_sidebar_layout', '_puid'].includes(cookie.name)), false);
+
+  // Export prefers server-rotated .chatgpt.com chunks over legacy host-only duplicates
+  seedCookie({ name: '__Secure-next-auth.session-token.0', value: 'legacy-host-0', domain: 'chatgpt.com' });
+  seedCookie({ name: '__Secure-next-auth.session-token.1', value: 'legacy-host-1', domain: 'chatgpt.com' });
+  const exported = await sendMessage({ type: 'CAPTURE_CREDENTIALS', provider: 'openai' });
+  assert.equal(exported.ok, true);
+  assert.equal(exported.credentials.openai.sessionToken, secondSessionToken);
 
   const unknown = await sendMessage({ type: 'INVITE_GET_CONFIG' });
   assert.equal(unknown.ok, false);

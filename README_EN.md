@@ -62,7 +62,7 @@ Open the extension from the browser toolbar, choose OpenAI, Claude, Antigravity,
 
 The extension creates PKCE parameters and opens the OpenAI authorization page. When the browser navigates to `localhost:1455/auth/callback`, the extension captures the code before navigation and exchanges it automatically.
 
-It also supports page-response token capture, manual code/verifier exchange, ChatGPT `sessionToken` import, and TXT/JSON export for up to 20 local records.
+It also supports page-response token capture, manual code/verifier exchange, ChatGPT `sessionToken` import (clearing old session and account-scoped cookies across all cookie scopes before writing), and TXT/JSON export for up to 20 local records.
 
 ### Claude
 

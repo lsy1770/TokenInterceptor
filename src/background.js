@@ -27,8 +27,31 @@ const AUTH_BASE    = 'https://auth.openai.com/oauth/authorize';   // ← 与 Nod
 const TOKEN_URL    = 'https://auth.openai.com/oauth/token';
 const SCOPE        = 'openid profile email offline_access';        // ← 与 Node.js 参考一致
 const CHATGPT_URL  = 'https://chatgpt.com/';
+// ChatGPT 服务端通过 Set-Cookie 写入 Domain=.chatgpt.com 的会话 Cookie；导入时必须使用同一作用域，
+// 否则服务端轮换后的 Cookie 会与导入的 host-only Cookie 同名并存，导致后续请求读到旧 token。
+const CHATGPT_COOKIE_DOMAIN = '.chatgpt.com';
 const SESSION_COOKIE_BASE = '__Secure-next-auth.session-token';
-const SESSION_COOKIE_CHUNK_SIZE = 3900;
+const SESSION_COOKIE_CHUNK_SIZE = 3933;
+const SESSION_COOKIE_BASES = [
+  SESSION_COOKIE_BASE,
+  '__Secure-authjs.session-token',
+  'next-auth.session-token',
+  'authjs.session-token'
+];
+// 与旧账号绑定的身份/会话 Cookie；切换账号时清除，避免页面继续显示或提交上一账号信息。
+// 保留 oai-did、Cloudflare 验证 Cookie（cf_clearance 等）与同意偏好，避免重新触发人机验证。
+const CHATGPT_ACCOUNT_COOKIE_NAMES = new Set([
+  'oai-client-auth-info',
+  '_puid',
+  'oai-sc',
+  'oai-gn',
+  'oai-client-session-epoch',
+  'codex_sidebar_layout',
+  'codex_sidebar_health_position',
+  'oai-home-model-picker-hint',
+  'oai_pl_permission_state'
+]);
+const CHATGPT_ACCOUNT_COOKIE_PREFIXES = ['oai-pp-', 'oai-tpp-'];
 
 const GROK_URL = 'https://grok.com/';
 const GROK_SSO_COOKIE_NAMES = [...GrokSSO.SSO_COOKIE_NAMES, ...GrokSSO.USERID_COOKIE_NAMES];
@@ -374,25 +397,89 @@ function cookiesRemove(details) {
   });
 }
 
-async function clearChatGPTSessionCookies() {
+function isChatGPTSessionCookieName(name) {
+  return SESSION_COOKIE_BASES.some(base => name === base || name.startsWith(base + '.'));
+}
+
+function isChatGPTStaleAccountCookieName(name) {
+  return CHATGPT_ACCOUNT_COOKIE_NAMES.has(name) ||
+    CHATGPT_ACCOUNT_COOKIE_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
+function isChatGPTCookieDomain(domain) {
+  return String(domain || '').toLowerCase().replace(/^\./, '') === 'chatgpt.com';
+}
+
+async function getChatGPTCookies() {
+  const byKey = new Map();
+  let succeeded = 0;
+  let lastError = null;
+  for (const query of [{ domain: 'chatgpt.com' }, { url: CHATGPT_URL }]) {
+    try {
+      const cookies = await cookiesGetAll(query);
+      succeeded++;
+      for (const cookie of cookies || []) {
+        if (!isChatGPTCookieDomain(cookie.domain)) continue;
+        const key = [
+          cookie.storeId || '',
+          String(cookie.domain || '').toLowerCase(),
+          cookie.path || '/',
+          cookie.name,
+          cookie.partitionKey ? JSON.stringify(cookie.partitionKey) : ''
+        ].join('|');
+        if (!byKey.has(key)) byKey.set(key, cookie);
+      }
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (!succeeded && lastError) throw lastError;
+  return [...byKey.values()];
+}
+
+function chatGPTCookieUrl(cookie) {
+  const host = String(cookie.domain || 'chatgpt.com').replace(/^\./, '');
+  const path = String(cookie.path || '/').startsWith('/') ? cookie.path : '/';
+  return `https://${host}${path}`;
+}
+
+async function removeChatGPTCookies(predicate) {
+  let remaining = [];
+  for (let pass = 0; pass < 4; pass++) {
+    const targets = (await getChatGPTCookies()).filter(predicate);
+    if (!targets.length) return;
+    for (const cookie of targets) {
+      try {
+        await cookiesRemove({ url: chatGPTCookieUrl(cookie), name: cookie.name });
+      } catch {
+        // 单个 Cookie 删除失败时继续处理其余 Cookie，最终以复查结果为准。
+      }
+    }
+    remaining = (await getChatGPTCookies()).filter(predicate);
+    if (!remaining.length) return;
+  }
+  if (remaining.length) {
+    const names = remaining.map(cookie => `${cookie.name}@${cookie.domain}${cookie.path || '/'}`);
+    throw new Error(`无法清除旧的 ChatGPT Cookie：${names.join(', ')}`);
+  }
+}
+
+async function clearChatGPTCookies() {
   if (!chrome.cookies) throw new Error('缺少 cookies 权限，请重新加载扩展');
-  const cookies = await cookiesGetAll({ url: CHATGPT_URL });
-  const targets = cookies.filter(c =>
-    c.name === SESSION_COOKIE_BASE ||
-    c.name.startsWith(SESSION_COOKIE_BASE + '.') ||
-    c.name === 'next-auth.session-token' ||
-    c.name.startsWith('next-auth.session-token.')
+  await removeChatGPTCookies(cookie =>
+    isChatGPTSessionCookieName(cookie.name) ||
+    isChatGPTStaleAccountCookieName(cookie.name)
   );
-  await Promise.all(targets.map(c => cookiesRemove({ url: CHATGPT_URL, name: c.name })));
 }
 
 async function writeChatGPTSessionCookies(sessionToken, expires) {
-  await clearChatGPTSessionCookies();
+  await clearChatGPTCookies();
 
   const expirationDate = parseCookieExpiry(expires);
   const chunks = chunkString(sessionToken.trim(), SESSION_COOKIE_CHUNK_SIZE);
   const baseDetails = {
     url: CHATGPT_URL,
+    domain: CHATGPT_COOKIE_DOMAIN,
     path: '/',
     secure: true,
     httpOnly: true,
@@ -537,20 +624,42 @@ async function readCookieFromAny(urls, name) {
   return '';
 }
 
-async function readChatGPTSessionToken() {
-  const cookies = await cookiesGetAll({ url: CHATGPT_URL });
+function joinChatGPTSessionChunks(cookies, base) {
   const chunks = [];
   let single = '';
   for (const cookie of cookies) {
-    if (cookie.name === SESSION_COOKIE_BASE) single = cookie.value;
-    else if (cookie.name.startsWith(SESSION_COOKIE_BASE + '.')) {
-      const index = Number(cookie.name.slice(SESSION_COOKIE_BASE.length + 1));
+    if (cookie.name === base) single = cookie.value;
+    else if (cookie.name.startsWith(base + '.')) {
+      const index = Number(cookie.name.slice(base.length + 1));
       if (Number.isInteger(index) && index >= 0) chunks[index] = cookie.value;
     }
   }
   const filled = chunks.filter(value => typeof value === 'string');
   if (filled.length && filled.length === chunks.length) return chunks.join('');
   return single;
+}
+
+async function readChatGPTSessionToken() {
+  const cookies = await cookiesGetAll({ url: CHATGPT_URL });
+  const groups = new Map();
+  for (const cookie of cookies || []) {
+    if (!isChatGPTSessionCookieName(cookie.name)) continue;
+    const key = [cookie.storeId || '', cookie.domain || '', cookie.path || '/'].join('|');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(cookie);
+  }
+  // 服务端轮换后的 Cookie 位于 .chatgpt.com 域；优先读取该作用域，避免与旧 host-only 分片混拼。
+  const ordered = [...groups.values()].sort((a, b) =>
+    (String(a[0].domain || '').startsWith('.') ? 0 : 1) -
+    (String(b[0].domain || '').startsWith('.') ? 0 : 1)
+  );
+  for (const base of SESSION_COOKIE_BASES) {
+    for (const group of ordered) {
+      const token = joinChatGPTSessionChunks(group, base);
+      if (token) return token;
+    }
+  }
+  return '';
 }
 
 async function fetchOpenAISession() {
